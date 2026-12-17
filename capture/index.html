@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hand sign recorder</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#0b0a10;--ink:#f3f0f7;--mute:#a39cae;--line:#2a2633;--card:#15131b;--hot:#ff4d6d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif}
+button{font:inherit;color:inherit;cursor:pointer;min-height:44px;border-radius:10px;border:1.5px solid var(--line);background:var(--card);padding:0 16px}
+button:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+.main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(280px,1fr);gap:20px;padding:20px;max-width:1400px;margin:auto}
+@media(max-width:900px){.main{grid-template-columns:1fr}}
+.stage{position:relative;border-radius:16px;overflow:hidden;background:#000;aspect-ratio:4/3}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.big{position:absolute;inset:0;display:grid;place-items:center;font-size:clamp(60px,14vw,160px);font-weight:700;text-shadow:0 4px 30px #000;pointer-events:none}
+.bar{position:absolute;left:12px;right:12px;bottom:12px;display:flex;gap:10px;align-items:center;justify-content:space-between;font-weight:600;text-shadow:0 1px 6px #000}
+.rec{color:var(--hot)}
+h1{font-size:28px;line-height:1.1;margin:0 0 6px}
+p{margin:0 0 12px;color:var(--mute)}
+.signs{display:grid;gap:8px;margin:14px 0}
+.sign{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;text-align:left;padding:10px 14px;height:auto}
+.sign[aria-pressed=true]{border-color:var(--hot);background:#2a1019}
+.sign b{font-weight:600}.sign small{color:var(--mute);grid-column:1/-1;font-size:13px;line-height:1.35}
+.sign span{font-variant-numeric:tabular-nums;color:var(--mute)}
+.sign .ok{color:#7ee2a8}
+.meter{height:6px;border-radius:9px;background:var(--line);grid-column:1/-1;overflow:hidden}.meter i{display:block;height:100%;background:var(--hot)}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.go{background:var(--hot);border-color:var(--hot);color:#fff;font-weight:700;flex:1}
+.note{font-size:14px;margin-top:12px}
+kbd{border:1px solid var(--line);border-radius:5px;padding:0 5px;font:13px Inter}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="main">
+  <div>
+    <div class="stage">
+      <video id="cam" playsinline muted></video>
+      <canvas id="ov"></canvas>
+      <div class="big" id="big">Loading…</div>
+      <div class="bar"><span id="hands">–</span><span id="st"></span></div>
+    </div>
+    <p class="note">Everything stays in this browser until you press Download. Nothing is uploaded.</p>
+  </div>
+  <div>
+    <h1>Hand sign recorder</h1>
+    <p>Pick a sign, press Record (or <kbd>Space</kbd>), hold the sign for 6 seconds. Move it around while you hold it: closer, further, tilted, left and right of the frame. Aim for the green tick on every sign.</p>
+    <div class="signs" id="signs"></div>
+    <div class="row">
+      <button class="go" id="go" disabled>Record</button>
+      <button id="undo" disabled>Undo last take</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="dl" disabled>Download data</button>
+      <button id="clear">Clear all</button>
+    </div>
+    <p class="note" id="msg"></p>
+  </div>
+</div>
+
+<script type="module">
+import {FilesetResolver,HandLandmarker} from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/vision_bundle.mjs';
+
+const SIGNS=[
+ {id:'kon',name:'Kon',how:'One hand. Index and pinky up as ears, middle and ring touching the thumb.'},
+ {id:'bang',name:'Bang',how:'One hand. Index and middle out together, thumb up, ring and pinky curled.'},
+ {id:'domain',name:'Domain Expansion',how:'One hand. Index and middle crossed, raised near your face.'},
+ {id:'dogs',name:'Divine Dogs',how:'Both hands overlapping, thumbs up as ears. Keep both hands in frame.'},
+ {id:'clap',name:'Alchemy clap',how:'Both palms pressed together in front of you.'},
+ {id:'none',name:'Nothing',how:'Anything else: open hands, fists, waving, scratching your face, near-misses of the signs above. Record more of this one.'}
+];
+const GOAL={none:600},GOAL_DEF=300,SECS=6,FPS=15;
+const $=i=>document.getElementById(i);
+const r3=v=>Math.round(v*1000)/1000;
+let takes=[],cur='kon',hl=null,state='idle',buf=[],lastT=0,last=null;
+
+/* storage: IndexedDB, one record per take */
+let idb=null;
+function db(){return new Promise((ok,no)=>{const q=indexedDB.open('hand-signs',1);q.onupgradeneeded=()=>q.result.createObjectStore('takes',{keyPath:'id'});q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)})}
+const tx=(m,f)=>new Promise((ok,no)=>{const t=idb.transaction('takes',m);const r=f(t.objectStore('takes'));t.oncomplete=()=>ok(r&&r.result);t.onerror=()=>no(t.error)});
+async function load(){try{idb=await db();takes=(await tx('readonly',s=>s.getAll()))||[];takes.sort((a,b)=>a.id-b.id)}catch(e){idb=null;$('msg').textContent='This browser won’t keep takes between visits, so download before closing.'}}
+async function put(t){if(idb)try{await tx('readwrite',s=>s.put(t))}catch(e){}}
+async function del(id){if(idb)try{await tx('readwrite',s=>s.delete(id))}catch(e){}}
+
+function counts(){const c={};SIGNS.forEach(s=>c[s.id]=0);takes.forEach(t=>c[t.label]+=t.frames.length);return c}
+function draw(){
+  const c=counts();
+  $('signs').innerHTML=SIGNS.map(s=>{const g=GOAL[s.id]||GOAL_DEF,n=c[s.id];return`<button class="sign" data-id="${s.id}" aria-pressed="${s.id===cur}"><b>${s.name}</b><span class="${n>=g?'ok':''}">${n>=g?'✓ ':''}${n} / ${g}</span><small>${s.how}</small><span class="meter"><i style="width:${Math.min(100,n/g*100)}%"></i></span></button>`}).join('');
+  $('undo').disabled=!takes.length||state!=='idle';$('dl').disabled=!takes.length;
+}
+$('signs').addEventListener('click',e=>{const b=e.target.closest('.sign');if(!b||state!=='idle')return;cur=b.dataset.id;draw()});
+
+function frame(res){
+  const hands=(res.landmarks||[]).map((lm,i)=>({side:res.handedness?.[i]?.[0]?.categoryName||'',score:r3(res.handedness?.[i]?.[0]?.score||0),lm:lm.map(p=>[r3(p.x),r3(p.y),r3(p.z)]),world:(res.worldLandmarks?.[i]||[]).map(p=>[r3(p.x),r3(p.y),r3(p.z)])}));
+  return{hands};
+}
+async function record(){
+  if(state!=='idle'||!hl)return;
+  state='count';draw();
+  for(const n of[3,2,1]){$('big').textContent=n;await new Promise(r=>setTimeout(r,700))}
+  $('big').textContent='';buf=[];state='rec';const t0=performance.now();
+  await new Promise(r=>{const tick=()=>{const left=SECS-(performance.now()-t0)/1000;$('st').innerHTML=`<span class="rec">● REC</span> ${Math.max(0,left).toFixed(1)} s · ${buf.length} frames`;left>0?requestAnimationFrame(tick):r()};tick()});
+  state='idle';$('st').textContent='';
+  const need=cur==='dogs'||cur==='clap'?2:1;
+  const kept=buf.filter(f=>cur==='none'?true:f.hands.length>=need);
+  if(kept.length<10){$('msg').textContent=`Only ${kept.length} usable frames: the camera didn’t see ${need===2?'both hands':'your hand'} enough. Try again with more light.`;draw();return}
+  const t={id:Date.now(),label:cur,frames:kept};takes.push(t);await put(t);
+  $('msg').textContent=`Saved ${kept.length} frames of ${SIGNS.find(s=>s.id===cur).name}${buf.length-kept.length?` (${buf.length-kept.length} dropped where hands weren’t seen)`:''}.`;draw();
+}
+$('go').addEventListener('click',record);
+addEventListener('keydown',e=>{if(e.code==='Space'&&e.target.tagName!=='BUTTON'){e.preventDefault();record()}});
+$('undo').addEventListener('click',async()=>{const t=takes.pop();if(t){await del(t.id);$('msg').textContent='Removed the last take.'}draw()});
+$('clear').addEventListener('click',async()=>{if(!takes.length)return;if($('clear').dataset.sure!=='1'){$('clear').dataset.sure='1';$('clear').textContent='Tap again to clear';setTimeout(()=>{$('clear').dataset.sure='';$('clear').textContent='Clear all'},3000);return}for(const t of takes)await del(t.id);takes=[];$('clear').dataset.sure='';$('clear').textContent='Clear all';draw()});
+$('dl').addEventListener('click',()=>{
+  const v=$('cam');const data={version:1,made:new Date().toString(),video:[v.videoWidth,v.videoHeight],signs:SIGNS.map(s=>s.id),takes};
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));a.download='hand-signs-data.json';document.body.appendChild(a);a.click();a.remove();
+  $('msg').textContent='Downloaded hand-signs-data.json. Put it in the anime-hand-signs/data folder.';
+});
+
+/* overlay */
+const B=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+function overlay(res){
+  const c=$('ov'),v=$('cam'),g=c.getContext('2d');
+  if(c.width!==v.videoWidth){c.width=v.videoWidth;c.height=v.videoHeight}
+  g.clearRect(0,0,c.width,c.height);
+  (res?.landmarks||[]).forEach((lm,i)=>{g.strokeStyle=i?'#7ee2a8':'#ff4d6d';g.lineWidth=3;g.beginPath();B.forEach(([a,b])=>{g.moveTo(lm[a].x*c.width,lm[a].y*c.height);g.lineTo(lm[b].x*c.width,lm[b].y*c.height)});g.stroke();g.fillStyle='#fff';lm.forEach(p=>{g.beginPath();g.arc(p.x*c.width,p.y*c.height,3,0,7);g.fill()})});
+  const n=res?.landmarks?.length||0;$('hands').textContent=n?`${n} hand${n>1?'s':''} seen`:'no hands seen';
+}
+function loop(){
+  const v=$('cam');
+  if(v.readyState>=2){const now=performance.now();const res=hl.detectForVideo(v,now);overlay(res);
+    if(state==='rec'&&now-lastT>=1000/FPS-2){lastT=now;buf.push(frame(res))}}
+  requestAnimationFrame(loop);
+}
+
+(async()=>{
+  await load();draw();
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,facingMode:'user'},audio:false});
+    $('cam').srcObject=s;await $('cam').play();
+  }catch(e){$('big').textContent='';$('msg').textContent='Camera blocked. Open this page at http://localhost:8000 and allow the camera.';return}
+  try{
+    const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm');
+    hl=await HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.5,minHandPresenceConfidence:.5,minTrackingConfidence:.5});
+  }catch(e){$('big').textContent='';$('msg').textContent='Couldn’t load the hand tracker: '+(e.message||e);return}
+  $('big').textContent='';$('go').disabled=false;draw();loop();
+})();
+</script>
+</body>
+</html>
